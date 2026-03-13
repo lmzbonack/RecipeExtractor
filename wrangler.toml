@@ -2,6 +2,10 @@ name = "recipe-extractor"
 main = "src/index.ts"
 compatibility_date = "2024-01-01"
 
+[[kv_namespaces]]
+binding = "DOMAIN_RENDER_KV"
+id = "47770cffb8d24e688ac398e67eac857f"
+
 [ai]
 binding = "AI"
 
