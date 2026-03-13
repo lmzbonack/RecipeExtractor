@@ -1,8 +1,13 @@
+import { extractDomain, getRenderMethod, setRenderMethod, RenderMethod } from "./kv";
+import { unauthorizedResponse, badRequestResponse, errorResponse } from "./errors";
+import { fetchHtmlSimple } from "./util";
+
 interface Env {
   AI: Ai;
   API_KEY: string;
   CLOUDFLARE_ACCOUNT_ID: string;
   CLOUDFLARE_API_TOKEN: string;
+  DOMAIN_RENDER_KV: KVNamespace;
 }
 
 const RECIPE_SCHEMA = {
@@ -24,25 +29,16 @@ const RECIPE_SCHEMA = {
   required: ["name", "ingredients", "instructions"]
 };
 
-async function fetchHtmlWithBrowser(url: string, accountId: string, apiToken: string): Promise<string> {
-  console.log("Fetching HTML with browser rendering from:", url);
+async function fetchHtmlBrowser(url: string, accountId: string, apiToken: string, waitForNetworkIdle: boolean): Promise<string> {
+  console.log(`Fetching HTML with browser rendering (networkIdle=${waitForNetworkIdle}) from:`, url);
 
-  try {
-    return await doBrowserFetch(url, accountId, apiToken, "networkidle2");
-  } catch (error) {
-    console.log("networkidle2 failed, trying without gotoOptions...", error instanceof Error ? error.message : String(error));
-    return await doBrowserFetch(url, accountId, apiToken, null);
-  }
-}
-
-async function doBrowserFetch(url: string, accountId: string, apiToken: string, waitUntil: string | null): Promise<string> {
   const requestBody: Record<string, unknown> = {
     url,
     viewport: { width: 1280, height: 720 }
   };
   
-  if (waitUntil) {
-    requestBody.gotoOptions = { waitUntil };
+  if (waitForNetworkIdle) {
+    requestBody.gotoOptions = { waitUntil: "networkidle2" };
   }
 
   const response = await fetch(
@@ -78,7 +74,18 @@ async function doBrowserFetch(url: string, accountId: string, apiToken: string, 
   return html;
 }
 
-async function extractRecipe(html: string, env: Env): Promise<{ name: string; author?: string; prep_time_in_minutes?: number; cook_time_in_minutes?: number; ingredients: string[]; instructions: string[] }> {
+async function tryRenderMethod(method: RenderMethod, recipeUrl: string, env: Env): Promise<string> {
+  switch (method) {
+    case "simple":
+      return await fetchHtmlSimple(recipeUrl);
+    case "browser":
+      return await fetchHtmlBrowser(recipeUrl, env.CLOUDFLARE_ACCOUNT_ID, env.CLOUDFLARE_API_TOKEN, false);
+    case "browser-idle":
+      return await fetchHtmlBrowser(recipeUrl, env.CLOUDFLARE_ACCOUNT_ID, env.CLOUDFLARE_API_TOKEN, true);
+  }
+}
+
+async function extractRecipe(html: string, env: Env): Promise<Record<string, unknown>> {
   const systemPrompt = `You are a recipe extraction assistant. Extract the recipe name, ingredients, and cooking instructions from the following HTML content of a recipe webpage. Return only valid JSON matching the schema provided.`;
 
   const userPrompt = `Extract the recipe from this HTML:\n\n${html.slice(0, 50000)}`;
@@ -107,32 +114,30 @@ async function extractRecipe(html: string, env: Env): Promise<{ name: string; au
   }
 
   const responseObj = response as Record<string, unknown>;
-  if (responseObj.response && typeof responseObj.response === "string") {
-    return JSON.parse(responseObj.response);
+  if (responseObj.response) {
+    if (typeof responseObj.response === "string") {
+      return JSON.parse(responseObj.response);
+    }
+    if (typeof responseObj.response === "object") {
+      return responseObj.response as Record<string, unknown>;
+    }
   }
 
-  return responseObj as { name: string; ingredients: string[]; instructions: string[] };
+  return responseObj;
 }
 
-function unauthorizedResponse(): Response {
-  return new Response(JSON.stringify({ error: "Unauthorized" }), {
-    status: 401,
-    headers: { "Content-Type": "application/json" }
-  });
-}
-
-function badRequestResponse(message: string): Response {
-  return new Response(JSON.stringify({ error: message }), {
-    status: 400,
-    headers: { "Content-Type": "application/json" }
-  });
-}
-
-function errorResponse(message: string): Response {
-  return new Response(JSON.stringify({ error: message }), {
-    status: 500,
-    headers: { "Content-Type": "application/json" }
-  });
+function isValidRecipeResponse(recipe: unknown): boolean {
+  if (!recipe || typeof recipe !== "object") return false;
+  const r = recipe as Record<string, unknown>;
+  const name = r.name;
+  const ingredients = r.ingredients;
+  const instructions = r.instructions;
+  
+  return (
+    typeof name === "string" && name.length > 0 &&
+    Array.isArray(ingredients) && ingredients.length > 0 &&
+    Array.isArray(instructions) && instructions.length > 0
+  );
 }
 
 export default {
@@ -153,25 +158,49 @@ export default {
       return badRequestResponse("Missing 'url' parameter");
     }
 
+    const domain = extractDomain(recipeUrl);
+    if (!domain) {
+      return badRequestResponse("Invalid URL");
+    }
+
+    const methods: RenderMethod[] = ["simple", "browser", "browser-idle"];
+    const storedMethod = await getRenderMethod(domain, env.DOMAIN_RENDER_KV);
+    const methodsToTry = storedMethod ? [storedMethod, ...methods.filter(m => m !== storedMethod)] : methods;
+
     let html: string;
+    let foundMethod: RenderMethod | null = null;
+    let recipe: Record<string, unknown> | null = null;
 
-    try {
-      html = await fetchHtmlWithBrowser(recipeUrl, env.CLOUDFLARE_ACCOUNT_ID, env.CLOUDFLARE_API_TOKEN);
-    } catch (fetchError) {
-      console.error("Browser rendering failed:", fetchError);
-      return errorResponse(`Failed to fetch recipe: ${fetchError instanceof Error ? fetchError.message : "Unknown error"}`);
+    for (const method of methodsToTry) {
+      try {
+        html = await tryRenderMethod(method, recipeUrl, env);
+        recipe = await extractRecipe(html, env) as Record<string, unknown>;
+        
+        if (!isValidRecipeResponse(recipe)) {
+          console.log(`Method "${method}" returned invalid/empty response, trying next...`);
+          continue;
+        }
+        
+        foundMethod = method;
+        break;
+      } catch (error) {
+        console.log(`Method "${method}" failed:`, error instanceof Error ? error.message : String(error));
+        continue;
+      }
     }
 
-    try {
-      const recipe = await extractRecipe(html, env);
-      return new Response(JSON.stringify(recipe), {
-        status: 200,
-        headers: { "Content-Type": "application/json" }
-      });
-    } catch (aiError) {
-      console.error("AI extraction error:", aiError);
-      const errorMessage = aiError instanceof Error ? aiError.message : String(aiError);
-      return errorResponse(`Failed to extract recipe: ${errorMessage}`);
+    if (!foundMethod || !recipe) {
+      return errorResponse("Failed to extract recipe: all methods failed or returned invalid data");
     }
+
+    if (!storedMethod && foundMethod) {
+      await setRenderMethod(domain, foundMethod, env.DOMAIN_RENDER_KV);
+      console.log(`Learned method "${foundMethod}" for domain: ${domain}`);
+    }
+
+    return new Response(JSON.stringify(recipe), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
   }
 };
