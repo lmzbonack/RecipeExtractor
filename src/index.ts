@@ -1,6 +1,6 @@
 import { extractDomain, getRenderMethod, setRenderMethod, RenderMethod } from "./kv";
 import { unauthorizedResponse, badRequestResponse, errorResponse } from "./errors";
-import { fetchHtmlSimple } from "./util";
+import { extractTextFromHtml, fetchHtmlSimple } from "./util";
 
 interface Env {
   AI: Ai;
@@ -66,12 +66,16 @@ async function fetchHtmlBrowser(url: string, accountId: string, apiToken: string
   }
   
   const html = data.result;
-  if (!html || typeof html !== "string") {
+
+  const cleanedHtml = extractTextFromHtml(html);
+  const truncated = cleanedHtml.slice(0, 12000);
+
+  if (!truncated || typeof truncated !== "string") {
     throw new Error("No HTML content returned from browser rendering");
   }
   
-  console.log("Browser render HTML length:", html.length);
-  return html;
+  console.log("Browser render HTML length:", truncated.length);
+  return cleanedHtml;
 }
 
 async function tryRenderMethod(method: RenderMethod, recipeUrl: string, env: Env): Promise<string> {
@@ -86,10 +90,16 @@ async function tryRenderMethod(method: RenderMethod, recipeUrl: string, env: Env
 }
 
 async function extractRecipe(html: string, env: Env): Promise<Record<string, unknown>> {
-  const systemPrompt = `You are a recipe extraction assistant. Extract the recipe name, ingredients, and cooking instructions from the following HTML content of a recipe webpage. Return only valid JSON matching the schema provided.`;
-
-  const userPrompt = `Extract the recipe from this HTML:\n\n${html.slice(0, 50000)}`;
-
+  const systemPrompt = `You are a precise recipe extraction assistant. 
+  Extract ONLY information explicitly present in the provided text.
+  If a field is not found in the text, use null - do NOT invent or infer values.
+  Return valid JSON matching the schema exactly.`;
+  
+  const userPrompt = `Extract the recipe from this webpage text. 
+  Only use information directly stated in the text below.
+  
+  TEXT:
+  ${html}`;
   console.log("Calling AI model with JSON schema...");
 
   const response = await env.AI.run(
